@@ -1,0 +1,6 @@
+--condition planning_only --seed 31 --changing_trial_maze 1 --num_epochs 250000 --run_name planning_only_changing_maze
+--condition planning_only --seed 32 --changing_trial_maze 1 --num_epochs 250000 --run_name planning_only_changing_maze
+--condition planning_only --seed 33 --changing_trial_maze 1 --num_epochs 250000 --run_name planning_only_changing_maze
+--condition continual --seed 31 --changing_trial_maze 1 --num_epochs 250000 --run_name continual_changing_maze
+--condition continual --seed 32 --changing_trial_maze 1 --num_epochs 250000 --run_name continual_changing_maze
+--condition continual --seed 33 --changing_trial_maze 1 --num_epochs 250000 --run_name continual_changing_maze

@@ -1,0 +1,5 @@
+--condition continual_jitter --seed 31
+--condition continual_jitter --seed 32
+--condition continual_jitter --seed 33
+--condition continual_jitter --seed 34
+--condition continual_jitter --seed 35

@@ -1,0 +1,22 @@
+# training outputs and SLURM logs (never commit weights)
+results/
+logs/*
+!logs/.gitkeep
+*.pt
+*.p
+*.pkl
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# os / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Docs
+docs/*
