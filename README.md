@@ -9,8 +9,8 @@ The model, task and handcrafted spacetime attractor are ported from [pysta](http
 
 ## Setup
 ```bash
-mamba env create -f environment.yml     # env "plandyn", installs this package in editable mode
-mamba activate plandyn
+conda env create -f environment.yml     # env "plandyn", installs this package in editable mode (mamba works too)
+conda activate plandyn
 python -m pytest                         # ~1 min; the pysta comparison runs if ../pysta exists
 ```
 

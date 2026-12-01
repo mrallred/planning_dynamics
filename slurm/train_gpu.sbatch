@@ -18,8 +18,8 @@ JOBFILE=${1:?usage: sbatch --array=0-N slurm/train_gpu.sbatch slurm/jobs/<table>
 K=${2:-5}
 
 module load python
-# eval "$(mamba shell hook --shell bash)"
-mamba activate plandyn
+eval "$(conda shell.bash hook)"        # makes 'conda activate' work in non-interactive batch shells
+conda activate plandyn
 cd "$SLURM_SUBMIT_DIR"
 
 mapfile -t LINES < "$JOBFILE"

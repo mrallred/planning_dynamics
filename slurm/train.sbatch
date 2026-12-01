@@ -26,9 +26,8 @@ shift
 EXTRA="$*"
 
 module load python
-# If 'mamba activate' fails in batch jobs, uncomment the next line (see SLURM_GUIDE section 2.6)
-# eval "$(mamba shell hook --shell bash)"
-mamba activate plandyn
+eval "$(conda shell.bash hook)"        # makes 'conda activate' work in non-interactive batch shells
+conda activate plandyn
 cd "$SLURM_SUBMIT_DIR"
 
 ARGS=$(sed -n "$((SLURM_ARRAY_TASK_ID + 1))p" "$JOBFILE")
