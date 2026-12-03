@@ -14,5 +14,7 @@ dependencies:
   - pytorch>=2.3,<3
   - pytest
   - ipykernel
+  - nbformat
+  - nbclient
   - pip:
       - -e .
