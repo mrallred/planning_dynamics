@@ -162,22 +162,27 @@ class STADynamics:
         z = z - z.logsumexp(-1, keepdim=True)
         return z.clamp(self.floor, 0.0).reshape(len(x), -1)
 
-    def run_trials(self, env, condition):
+    def run_trials(self, env, condition, record_every_tau=None):
         """Run one batch of full trials (planning, then execution with greedy actions), with noise, as pysta does.
         Returns end-of-planning state and input, the state after execution step 0 (reward already off in the
-        planning-only condition, agent not yet moved), start locations, optimal plans, rewards, and accuracy."""
+        planning-only condition, agent not yet moved), start locations, optimal plans, rewards, and accuracy.
+        With `record_every_tau`, also the planning-phase trajectory, 'traj_planning' (snapshots, B, N), float32."""
         set_condition(env, condition)
         env.reset()
         B = env.batch
         start, opt, rews = env.loc.clone(), optimal_plans(env), env.rews.clone()
         z = torch.full((B, self.N), -np.log(self.L), dtype=self.dtype)
         out, correct = {}, []
+        rec = int(record_every_tau * self.tau) if record_every_tau else None
+        traj = [z.float()] if rec else None
         while not torch.all(env.finished):
             obs = env.observation()
             u = self.prepare(obs)
             for it in range(self.iters_per_step):
                 noise = torch.randn(B, self.N, dtype=self.dtype) * self.rec_noise
                 z = self.F(z, u, noise=noise, shift=(env.step_num > 0 and it < self.tau * self.shift_time))
+                if rec and env.step_num < 0 and (it + 1) % rec == 0:
+                    traj.append(z.float())
             if env.step_num == -1:
                 out["x_end"], out["obs_end"] = z.clone(), obs.clone()
             if env.step_num == 0:
@@ -192,6 +197,8 @@ class STADynamics:
             env.step(action)
         out.update(start=start, optimal_plan=opt, rews=rews,
                    accuracy=torch.nanmean(torch.stack(correct)).item(), condition=condition)
+        if rec:
+            out["traj_planning"] = torch.stack(traj)
         return out
 
 
@@ -289,6 +296,19 @@ def relax(dyn, x, u, n_tau=2000, check_every_tau=50, tol=1e-10):
             if (c(x) - c(x_prev)).abs().max().item() < tol:
                 break
     return x, done
+
+
+def trajectory(dyn, x, u, n_tau, every_tau=1.0):
+    """Noiseless trajectory from x under fixed input u, recorded every `every_tau` time constants:
+    (n_tau / every_tau + 1, B, N), starting with x itself."""
+    step = int(every_tau * dyn.tau)
+    out = [x]
+    with torch.no_grad():
+        for _ in range(int(n_tau / every_tau)):
+            for _ in range(step):
+                x = dyn.F(x, u)
+            out.append(x)
+    return torch.stack(out)
 
 
 def jacobian_eigs(dyn, x, u):

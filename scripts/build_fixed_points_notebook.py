@@ -22,7 +22,8 @@ SWEEP_C = [0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0]   # denser near 
 SWEEP_N_STARTS = 4       # start locations included in the sweep (one reference trial each)
 Q_TOL = 1e-12            # q below this: fixed point; above: slow point
 D_TOL = 1e-2             # distance (firing rates) for "same state"
-EIG_TOL = 1e-6           # |λ| within this of 1 counts as marginal (neutral direction)\""""), )
+EIG_TOL = 1e-6           # |λ| within this of 1 counts as marginal (neutral direction)
+N_TAU_TRAJ = 200         # length of the trajectories shown in section 5c\""""), )
 cells[-1].metadata["tags"] = ["parameters"]
 
 cells.append(code("""import time
@@ -54,7 +55,8 @@ cells.append(md("""## 1. Trials and task performance
 One batch of trials per condition, planning fixed at 6 steps, greedy actions, noise as in pysta. Task accuracy = fraction of execution steps on which the chosen move is optimal. For a handcrafted network the planning phase is identical in both conditions, so the end-of-planning states used below come from the planning-only batch (which also gives the state after execution step 0, with reward input already off)."""))
 
 cells.append(code("""t0 = time.time()
-trials = {c: dyn.run_trials(env, c) for c in ["continual", "planning_only"]}
+trials = {c: dyn.run_trials(env, c, record_every_tau=(2 if c == "planning_only" else None))
+          for c in ["continual", "planning_only"]}
 dec_trials = dyn.run_trials(env, "planning_only")          # separate trials, same maze, for the decoders
 d = trials["planning_only"]
 start, opt = d["start"].numpy(), d["optimal_plan"].numpy()
@@ -242,6 +244,62 @@ axs[1].plot(SWEEP_C, ref_p.mean(1), "o-", color=COL["orange"], label="reference 
 axs[1].set(xlabel="reward input scale c", ylabel="decoder probability", ylim=(-0.02, 1.02), title="own-plan probability per start (grey)")
 axs[1].legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2)
 save(fig, "sweep"); plt.show()"""))
+
+cells.append(md("""### 5c. Trajectories with reward off and reward on
+
+The trials from one start location in the reward-on test (the location with most trials), shown twice from the same end-of-planning states: **left**, reward removed; **right**, the reference trial's full input applied (★ = the reference trial's own end-of-planning state). Each panel has its own principal-component basis, fit to the states it shows (planning plus that phase), so each shows its own dynamics as fully as possible; positions are therefore not comparable across panels. Grey: the planning phase, from the common initial state. The projection captures only part of the variance (given on the axes; to rotate in Jupyter, run `%matplotlib widget` first, which needs `ipympl`), so the distances printed below, computed in the full state space, carry the claim."""))
+
+cells.append(code("""from matplotlib.lines import Line2D
+s_ex = np.bincount(start[idx_start]).argmax()
+in_s = start[idx_start] == s_ex
+ids, ref = idx_start[in_s], idx_ref[in_s][0]
+traj_plan = dyn.rates(d["traj_planning"][:, ids].double())                       # (snapshots, trials, N)
+traj_off = dyn.rates(fp.trajectory(dyn, d["x_end"][ids], u_off[ids], n_tau=N_TAU_TRAJ))
+traj_on = dyn.rates(fp.trajectory(dyn, d["x_end"][ids], dyn.prepare(d["obs_end"][[ref] * len(ids)]), n_tau=N_TAU_TRAJ))
+r_ref = dyn.rates(d["x_end"][[ref]])
+
+def pca3(*trajs):
+    # projection onto the top three principal components of the given states, and the variance explained
+    allr = torch.cat([t.reshape(-1, dyn.N) for t in trajs]).numpy()
+    mu = allr.mean(0)
+    _, S, Vt = np.linalg.svd(allr - mu, full_matrices=False)
+    return (lambda r: ((r.reshape(-1, dyn.N).numpy() - mu) @ Vt[:3].T).reshape(*r.shape[:-1], 3)), S ** 2 / (S ** 2).sum()
+
+spread = lambda r: torch.pdist(r).mean().item()
+to_ref = lambda r: (r - r_ref).norm(dim=1).mean().item()
+print(f"start location {s_ex}: {len(ids)} trials, reference trial {ref}. Full state space (rates):")
+print(f"  mean distance between trials: end of planning {spread(traj_off[0]):.3f} | after {N_TAU_TRAJ} tau "
+      f"reward off {spread(traj_off[-1]):.3f}, reward on {spread(traj_on[-1]):.3f}")
+print(f"  mean distance to the reference trial's state: end of planning {to_ref(traj_on[0]):.3f} | "
+      f"after {N_TAU_TRAJ} tau with its reward {to_ref(traj_on[-1]):.3f}")
+
+fig = plt.figure(figsize=(10.5, 5.2))
+for k, (traj, col, title) in enumerate([(traj_off, COL["orange"], "reward off"),
+                                        (traj_on, COL["aqua"], "reward on (reference trial's input)")]):
+    proj, var = pca3(traj_plan, traj, *([r_ref] if k == 1 else []))               # basis for this panel only
+    P_plan, P = proj(traj_plan), proj(traj)
+    ax = fig.add_subplot(1, 2, k + 1, projection="3d")
+    ax.computed_zorder = False                                                      # respect zorder: keep markers on top
+    for j in range(len(ids)):
+        ax.plot(*P_plan[:, j].T, color="#c8c8c8", lw=0.7, zorder=1)
+        ax.plot(*P[:, j].T, color=col, lw=1.2, alpha=0.75, zorder=2)
+    ax.scatter(*P[0].T, s=22, color=COL["blue"], depthshade=False, zorder=3)
+    ax.scatter(*P[-1].T, s=40, marker="x", color="#222222", depthshade=False, zorder=4)
+    if k == 1:
+        ax.scatter(*proj(r_ref)[0], s=320, marker="*", color="#222222", edgecolor="white", linewidth=1.0, depthshade=False, zorder=5)
+    ax.set_xlabel(f"PC1 ({var[0]:.0%})"); ax.set_ylabel(f"PC2 ({var[1]:.0%})"); ax.set_zlabel(f"PC3 ({var[2]:.0%})")
+    for pane in (ax.xaxis.pane, ax.yaxis.pane, ax.zaxis.pane):
+        pane.set_facecolor("white"); pane.set_edgecolor("#e6e6e6")
+    ax.view_init(elev=22, azim=-58)
+    ax.set_title(f"{MODEL}: {title}")
+handles = [Line2D([], [], color="#c8c8c8", lw=1.5, label="planning (reward on)"),
+           Line2D([], [], color=COL["orange"], lw=2, label="after reward removed"),
+           Line2D([], [], color=COL["aqua"], lw=2, label="with the reference trial's input"),
+           Line2D([], [], color=COL["blue"], marker="o", ls="", label="end of planning"),
+           Line2D([], [], color="#222222", marker="x", ls="", label=f"after {N_TAU_TRAJ} τ"),
+           Line2D([], [], color="#222222", marker="*", markersize=12, ls="", label="reference trial")]
+fig.legend(handles=handles, loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.04))
+save(fig, "trajectories"); plt.show()"""))
 
 cells.append(md("""## 6. Summary against the predictions"""))
 
