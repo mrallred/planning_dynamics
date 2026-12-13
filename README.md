@@ -18,3 +18,11 @@ python scripts/clock_check.py results/models/*/seed3*/final.pt > results/analysi
 # make the figures (results/figures/notebooks/) and videos (results/animations/)
 jupyter nbconvert --to notebook --execute --inplace notebooks/*.ipynb
 ```
+
+## Notebooks
+
+- `1_training_behaviour.ipynb`: loss and accuracy over training; task accuracy in each condition, against chance; accuracy against the number of iterations per step and the number of planning steps.
+- `2_planning.ipynb`: the end of planning, with the reward held on or removed: trajectories, plan decoding over time, planning horizon, distance between trials from the same start location, fixed points and their Jacobian eigenvalues, and the working-memory rhythm's period.
+- `3_execution.ipynb`: the trial as trained: trajectories, speed, spread, plan decoding, readout accuracy, and the dynamics within a step.
+- `4_perturbations.ipynb`: pushing the end-of-planning state towards another trial's, with the reward held on (does it return?) and then executing (whose path does the agent take?); return time against the Jacobian's prediction; a new reward input.
+- `5_videos.ipynb`: videos of the trajectories of all models (reward on, reward off, execution), and of the working-memory network with the reward removed for a long time.
