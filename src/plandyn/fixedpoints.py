@@ -10,8 +10,8 @@ The analysis functions are model-agnostic. A model enters through an adapter wit
     coords(x)                   coordinates in which speed is measured (STA: rates; an RNN would use x itself)
     readout_plan(x)             the model's own plan if it has an explicit one (STA), else None
     run_trials(env)             one batch of trials -> dict (see STADynamics.run_trials)
-`STADynamics` implements this for the STA (kappa=0, Eq. 3) and the STA with memory (kappa=1, Eq. 4).
-An RNN adapter with the same methods can be added later without changing anything else.
+`STADynamics` implements this for the STA (kappa=0, Eq. 3) and the STA with memory (kappa=1, Eq. 4);
+`RNNDynamics` for a trained VanillaRNN (Eq. 1). Adapters may also provide `jacobian(x, u)` in closed form.
 """
 import warnings
 
@@ -21,7 +21,7 @@ from sklearn.linear_model import LogisticRegressionCV
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from . import envs
+from . import envs, checkpoint
 
 
 # ---------------------------------------------------------------- environment helpers
@@ -149,6 +149,13 @@ class STADynamics:
     def readout_plan(self, x):
         return x.reshape(len(x), self.T1, self.L)[:, 1:].argmax(-1)
 
+    def project(self, x):
+        """The nearest valid state, as one iteration leaves it: each subspace normalised (log-sum-exp 0) and clamped
+        to [floor, 0]. For states built by hand (pushes), which can leave that set."""
+        z = x.reshape(len(x), self.T1, self.L)
+        z = z - z.logsumexp(-1, keepdim=True)
+        return z.clamp(self.floor, 0.0).reshape(len(x), -1)
+
     def F(self, x, u, noise=None, shift=False):
         r = x.exp()
         m = torch.maximum(r @ self.W.T + self.b, self.log_floor.exp()).log()
@@ -162,27 +169,37 @@ class STADynamics:
         z = z - z.logsumexp(-1, keepdim=True)
         return z.clamp(self.floor, 0.0).reshape(len(x), -1)
 
-    def run_trials(self, env, condition, record_every_tau=None):
+    def run_trials(self, env, condition, record_every_tau=None, record_all=False, x_override=None,
+                   noiseless_execution=False):
         """Run one batch of full trials (planning, then execution with greedy actions), with noise, as pysta does.
+        x_override (B, N): replaces the state at the end of planning (before the first action; x_end is then the
+        replaced state). noiseless_execution: no recurrent noise after planning. 'locs': the location after each
+        action (actions, B).
         Returns end-of-planning state and input, the state after execution step 0 (reward already off in the
-        planning-only condition, agent not yet moved), start locations, optimal plans, rewards, and accuracy.
-        With `record_every_tau`, also the planning-phase trajectory, 'traj_planning' (snapshots, B, N), float32."""
+        working-memory condition, agent not yet moved), start locations, optimal plans, rewards, accuracy, and
+        whether each action was optimal ('correct_steps', actions x B). With `record_every_tau`, also the
+        planning-phase trajectory, 'traj_planning' (snapshots, B, N), float32; with record_all as well, the whole
+        trial, 'traj_all', and the step each snapshot belongs to, 'traj_step' (planning steps < 0)."""
         set_condition(env, condition)
         env.reset()
         B = env.batch
         start, opt, rews = env.loc.clone(), optimal_plans(env), env.rews.clone()
         z = torch.full((B, self.N), -np.log(self.L), dtype=self.dtype)
-        out, correct = {}, []
+        out, correct, locs = {}, [], []
         rec = int(record_every_tau * self.tau) if record_every_tau else None
         traj = [z.float()] if rec else None
+        steps = [env.step_num] if rec else None
         while not torch.all(env.finished):
             obs = env.observation()
             u = self.prepare(obs)
             for it in range(self.iters_per_step):
-                noise = torch.randn(B, self.N, dtype=self.dtype) * self.rec_noise
+                noise = None if (noiseless_execution and env.step_num >= 0) else \
+                    torch.randn(B, self.N, dtype=self.dtype) * self.rec_noise
                 z = self.F(z, u, noise=noise, shift=(env.step_num > 0 and it < self.tau * self.shift_time))
-                if rec and env.step_num < 0 and (it + 1) % rec == 0:
-                    traj.append(z.float())
+                if rec and (env.step_num < 0 or record_all) and (it + 1) % rec == 0:
+                    traj.append(z.float()); steps.append(env.step_num)
+            if env.step_num == -1 and x_override is not None:
+                z = x_override.to(self.dtype).clone()
             if env.step_num == -1:
                 out["x_end"], out["obs_end"] = z.clone(), obs.clone()
             if env.step_num == 0:
@@ -190,15 +207,136 @@ class STADynamics:
             pi = self.rates(z).reshape(B, self.T1, self.L)[:, 1].float()  # policy = subspace 1
             adj = env.adjacency[env.batch_inds, env.loc]
             action = ((pi + 1e-20) * adj).argmax(-1)
-            if env.step_num >= 0:
+            executing = env.step_num >= 0
+            if executing:
                 ok = env.optimal_actions()[env.batch_inds, action]
                 ok[env.finished] = float("nan")
                 correct.append(ok)
             env.step(action)
-        out.update(start=start, optimal_plan=opt, rews=rews,
+            if executing:
+                locs.append(env.loc.clone())
+        out.update(start=start, optimal_plan=opt, rews=rews, correct_steps=torch.stack(correct), locs=torch.stack(locs),
                    accuracy=torch.nanmean(torch.stack(correct)).item(), condition=condition)
         if rec:
-            out["traj_planning"] = torch.stack(traj)
+            steps = np.array(steps)
+            out["traj_planning"] = torch.stack(traj)[steps < 0] if record_all else torch.stack(traj)
+            if record_all:
+                out["traj_all"], out["traj_step"] = torch.stack(traj), steps
+        return out
+
+
+# ---------------------------------------------------------------- the RNN adapter
+
+def condition_of(kwargs):
+    """Training condition of a network from its kwargs."""
+    if kwargs["working_memory"]:
+        return "planning_only"
+    return "continual" if isinstance(kwargs["iters_per_action"], int) else "continual_jitter"
+
+
+class RNNDynamics:
+    """A trained VanillaRNN (report Eq. 1). State x = pre-activations (B, N); rates ReLU(x); speed measured on x.
+
+    One iteration:  x <- (1 - a) x + a (W_rec ReLU(x) + W_in u + b_rec)   (+ noise inside the bracket, as in pysta).
+    """
+
+    def __init__(self, rnn, dtype=torch.float64):
+        assert not rnn.nonlin_output, "only the linear readout is implemented"
+        g = lambda p: p.detach().to(dtype)
+        self.W, self.W_in = g(rnn.Wrec), g(rnn.Win)
+        self.b, self.x0 = g(rnn.brec)[:, 0], g(rnn.z0)[:, 0]
+        self.W_out, self.b_out = g(rnn.Wout), g(rnn.bout)[:, 0]
+        self.tau, self.N, self.dtype = float(rnn.tau), rnn.Nrec, dtype
+        self.alpha = 1.0 / self.tau
+        self.iters_per_step, self.rec_noise = rnn.iters_per_action, rnn.rec_noise
+        self.name, self.condition, self.kwargs = "rnn", None, {}
+
+    @classmethod
+    def from_checkpoint(cls, path, n_trials, seed=0, planning_steps=6):
+        """Load a trained network and a batch environment in its own training maze, planning fixed at
+        `planning_steps`, input noise off (frozen, clean inputs for the analysis). Returns (dyn, env)."""
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        rnn, env, ck = checkpoint.load_model(path, batch_size=n_trials, planning_steps=[planning_steps])
+        env.inp_noise = env.inp_noise_planning = 0.0
+        dyn = cls(rnn)
+        dyn.kwargs, dyn.condition = dict(ck["kwargs"]), condition_of(ck["kwargs"])
+        dyn.name = f"{ck['kwargs'].get('run_name', dyn.condition)}_seed{ck['kwargs']['seed']}"
+        return dyn, env
+
+    # -- adapter interface
+    def prepare(self, obs):
+        return obs.to(self.dtype) @ self.W_in.T + self.b
+
+    def rates(self, x):
+        return torch.relu(x)
+
+    def readout_plan(self, x):
+        return None                                                       # no explicit plan units
+
+    def F(self, x, u, noise=None):
+        drive = torch.relu(x) @ self.W.T + u
+        if noise is not None:
+            drive = drive + noise
+        return (1 - self.alpha) * x + self.alpha * drive
+
+    def jacobian(self, x, u):
+        """Closed form: J = (1 - a) I + a W_rec diag(1[x > 0]), for each point (B, N, N)."""
+        D = (x > 0).to(self.dtype)
+        return (1 - self.alpha) * torch.eye(self.N, dtype=self.dtype) + self.alpha * self.W[None] * D[:, None, :]
+
+    def policy(self, x):
+        return torch.softmax(torch.relu(x) @ self.W_out.T + self.b_out, -1)
+
+    def run_trials(self, env, condition, record_every_tau=None, record_all=False, x_override=None,
+                   noiseless_execution=False):
+        """As STADynamics.run_trials, for the RNN: greedy actions over reachable locations, recurrent noise as in
+        training, a random 9-11 iterations per step for networks trained that way. x_override, noiseless_execution
+        and 'locs' as there."""
+        set_condition(env, condition)
+        env.reset()
+        B = env.batch
+        start, opt, rews = env.loc.clone(), optimal_plans(env), env.rews.clone()
+        x = self.x0.expand(B, -1).clone()
+        out, correct, locs = {}, [], []
+        rec = int(record_every_tau * self.tau) if record_every_tau else None
+        traj = [x.float()] if rec else None
+        steps = [env.step_num] if rec else None
+        k = 0
+        while not torch.all(env.finished):
+            obs = env.observation()
+            u = self.prepare(obs)
+            n_it = self.iters_per_step if isinstance(self.iters_per_step, int) else int(np.random.choice(self.iters_per_step))
+            for _ in range(n_it):
+                noise = None if (noiseless_execution and env.step_num >= 0) else \
+                    torch.randn(B, self.N, dtype=self.dtype) * self.rec_noise
+                x = self.F(x, u, noise=noise)
+                k += 1
+                if rec and (env.step_num < 0 or record_all) and k % rec == 0:
+                    traj.append(x.float()); steps.append(env.step_num)
+            if env.step_num == -1 and x_override is not None:
+                x = x_override.to(self.dtype).clone()
+            if env.step_num == -1:
+                out["x_end"], out["obs_end"] = x.clone(), obs.clone()
+            if env.step_num == 0:
+                out["x_exec0"] = x.clone()
+            adj = env.adjacency[env.batch_inds, env.loc]
+            action = ((self.policy(x).float() + 1e-20) * adj).argmax(-1)
+            executing = env.step_num >= 0
+            if executing:
+                ok = env.optimal_actions()[env.batch_inds, action]
+                ok[env.finished] = float("nan")
+                correct.append(ok)
+            env.step(action)
+            if executing:
+                locs.append(env.loc.clone())
+        out.update(start=start, optimal_plan=opt, rews=rews, correct_steps=torch.stack(correct), locs=torch.stack(locs),
+                   accuracy=torch.nanmean(torch.stack(correct)).item(), condition=condition)
+        if rec:
+            steps = np.array(steps)
+            out["traj_planning"] = torch.stack(traj)[steps < 0] if record_all else torch.stack(traj)
+            if record_all:
+                out["traj_all"], out["traj_step"] = torch.stack(traj), steps
         return out
 
 
@@ -208,14 +346,14 @@ class PlanDecoders:
     """One L2-regularised logistic regression per future step d = 1..T, from rates to the location d steps ahead
     on the optimal path. Regularisation strength chosen by 5-fold cross-validation on the training trials."""
 
-    def __init__(self, L=16, Cs=(0.01, 0.1, 1.0, 10.0)):
-        self.L, self.Cs, self.models = L, Cs, []
+    def __init__(self, L=16, Cs=(0.01, 0.1, 1.0, 10.0), cv=5):
+        self.L, self.Cs, self.cv, self.models = L, Cs, cv, []
 
     def fit(self, rates, plans):
         X = np.asarray(rates, dtype=np.float64)
         self.models = []
         for d in range(plans.shape[1]):
-            clf = make_pipeline(StandardScaler(), LogisticRegressionCV(Cs=list(self.Cs), cv=5, max_iter=3000,
+            clf = make_pipeline(StandardScaler(), LogisticRegressionCV(Cs=list(self.Cs), cv=self.cv, max_iter=3000,
                                                                       class_weight="balanced", scoring="accuracy"))
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", FutureWarning)   # sklearn API-change notices, not about this fit
@@ -245,6 +383,16 @@ class PlanDecoders:
         ok = (plan == np.asarray(true_plans)).all(1)
         self.threshold = float(np.quantile(conf[ok].min(1), quantile)) if ok.any() else 1.0
         return self.threshold
+
+
+def start_baseline(start_train, plans_train, start_test):
+    """Floor for plan decoding: predict each future step from the start location alone, as the most common
+    optimal location at that step among training trials from the same start. Returns (B_test, T)."""
+    start_train, plans_train, start_test = map(np.asarray, (start_train, plans_train, start_test))
+    T, L = plans_train.shape[1], int(max(plans_train.max(), start_test.max())) + 1
+    table = {s: [np.bincount(plans_train[start_train == s, d], minlength=L).argmax() for d in range(T)]
+             for s in np.unique(start_train)}
+    return np.array([table.get(s, [-1] * T) for s in start_test])
 
 
 # ---------------------------------------------------------------- fixed and slow points
@@ -311,12 +459,141 @@ def trajectory(dyn, x, u, n_tau, every_tau=1.0):
     return torch.stack(out)
 
 
-def jacobian_eigs(dyn, x, u):
-    """Eigenvalues of dF/dx at each point (autograd, vectorised over points)."""
+def rollout(dyn, x, u, times_tau):
+    """Noiseless states at the given times (in tau, ascending, multiples of 1/tau iterations) under constant
+    input u, starting from x at time 0: (len(times_tau), B, N)."""
+    its = [int(round(t * dyn.tau)) for t in times_tau]
+    out, done = [], 0
+    with torch.no_grad():
+        for k in its:
+            for _ in range(k - done):
+                x = dyn.F(x, u)
+            done = k
+            out.append(x)
+    return torch.stack(out)
+
+
+class StepMap:
+    """One environment step of a model: G(x) = F^K(x) under constant input, K = iterations per step.
+    Every fixed point of F is a fixed point of G; G also has fixed points at cycles locked to the step, so
+    finding none rules out plan-specific step-locked cycles as well as point attractors. Times (tau) are
+    counted in steps, so find_fixed_points(StepMap(dyn), ..., pre_relax_tau=20) pre-relaxes 20 steps."""
+
+    def __init__(self, dyn, K=None):
+        its = dyn.iters_per_step
+        self.dyn, self.K = dyn, int(K or (its if isinstance(its, int) else round(float(np.mean(its)))))
+        self.N, self.dtype, self.tau = dyn.N, dyn.dtype, 1
+        if hasattr(dyn, "coords"):
+            self.coords = dyn.coords
+        if hasattr(dyn, "jacobian"):
+            self.jacobian = self._jacobian
+
+    def F(self, x, u):
+        for _ in range(self.K):
+            x = self.dyn.F(x, u)
+        return x
+
+    def _jacobian(self, x, u):
+        """dG/dx: the product of the single-iteration Jacobians along the step."""
+        J = torch.eye(self.N, dtype=self.dtype).expand(len(x), -1, -1)
+        for _ in range(self.K):
+            J = self.dyn.jacobian(x, u) @ J
+            x = self.dyn.F(x, u)
+        return J
+
+    def rates(self, x):
+        return self.dyn.rates(x)
+
+
+def jacobian(dyn, x, u):
+    """dF/dx at each point (B, N, N): the adapter's closed form if it has one, else autograd."""
+    if hasattr(dyn, "jacobian"):
+        return dyn.jacobian(x, u)
+    f = lambda xi, ui: dyn.F(xi[None], ui[None])[0]
+    return torch.func.vmap(torch.func.jacrev(f))(x, u)
+
+
+def residual_q(dyn, x, u):
+    """q(x) = 1/2 |F(x) - x|^2 in state coordinates (the quantity the Gauss-Newton search drives to zero)."""
+    return 0.5 * ((dyn.F(x, u) - x) ** 2).sum(-1)
+
+
+def newton_fixed_points(dyn, x0, u, max_iter=60, tol=1e-24, chunk=25, max_halvings=40, patience=5, min_gain=1e-3):
+    """Minimise q(x) = 1/2 |F(x) - x|^2 from each starting point by damped Gauss-Newton.
+
+    Each step solves (J - I) dx = -(F(x) - x) (LU; least squares where that matrix is singular, e.g. along the
+    marginal directions of the STA with memory), then halves the step until q decreases. For the ReLU RNN, F is
+    affine within an activation pattern, so a full step lands exactly on that pattern's fixed point and iterating
+    updates the pattern (the idea behind SCYFI, Eisenmann et al. 2023); convergence is to machine precision.
+    A search stops when q < tol, when no step decreases q, or when q has fallen by less than a fraction min_gain
+    over `patience` iterations (stalled away from a fixed point). Returns the points, their q, and the number of
+    iterations used (B,)."""
+    xs, qs, its = [], [], []
+    for s in range(0, len(x0), chunk):
+        x, uu = x0[s:s + chunk].clone(), u[s:s + chunk]
+        q = residual_q(dyn, x, uu)
+        it = torch.zeros(len(x), dtype=torch.long)
+        live = q > tol
+        eye = torch.eye(x.shape[1], dtype=x.dtype)
+        hist = [q.clone()]
+        for _ in range(max_iter):
+            ids = torch.where(live)[0]
+            if len(ids) == 0:
+                break
+            xa, ua, qa = x[ids], uu[ids], q[ids]
+            r = dyn.F(xa, ua) - xa
+            A = jacobian(dyn, xa, ua) - eye
+            dx, info = torch.linalg.solve_ex(A, -r)
+            bad = (info != 0) | ~torch.isfinite(dx).all(1)
+            if bad.any():
+                dx[bad] = torch.linalg.lstsq(A[bad], -r[bad].unsqueeze(-1)).solution[..., 0]
+            t = torch.ones(len(ids), dtype=x.dtype)
+            xn = xa + dx
+            qn = residual_q(dyn, xn, ua)
+            for _ in range(max_halvings):
+                worse = ~(qn < qa)
+                if not worse.any():
+                    break
+                t[worse] /= 2
+                xn[worse] = xa[worse] + t[worse, None] * dx[worse]
+                qn[worse] = residual_q(dyn, xn[worse], ua[worse])
+            ok = qn < qa
+            x[ids[ok]], q[ids[ok]] = xn[ok], qn[ok]
+            it[ids] += 1
+            live[ids[~ok]] = False                       # no decrease possible
+            hist.append(q.clone())
+            if len(hist) > patience:
+                live &= ~(q > (1 - min_gain) * hist[-1 - patience])   # stalled
+            live &= q > tol
+        xs.append(x); qs.append(q); its.append(it)
+    return torch.cat(xs), torch.cat(qs), torch.cat(its)
+
+
+def classify_jacobian(J, tau, eig_tol=1e-6):
+    """Linear stability of fixed points from the Jacobian of one iteration, J (B, N, N). Returns a dict of (B,)
+    arrays: rho (largest |lambda|), n_unstable (|lambda| > 1), n_marginal (|lambda| = 1 within eig_tol),
+    t_slow (decay time of the slowest mode, in tau; inf if rho >= 1), dom_period (period in iterations of the
+    dominant eigenvalue's rotation; inf if it is real), and the eigenvalues themselves (B, N), complex."""
+    lam = torch.linalg.eigvals(J)
+    mag = lam.abs()
+    rho = mag.max(1).values
+    dom = lam[torch.arange(len(lam)), mag.argmax(1)]
+    ang = dom.angle().abs()
+    with np.errstate(divide="ignore"):
+        period = np.where(ang.numpy() > 1e-9, 2 * np.pi / ang.numpy(), np.inf)
+        t_slow = np.where(rho.numpy() < 1, -1.0 / np.log(rho.numpy()) / tau, np.inf)
+    return dict(rho=rho.numpy(), n_unstable=(mag > 1 + eig_tol).sum(1).numpy(),
+                n_marginal=((mag - 1).abs() <= eig_tol).sum(1).numpy(), t_slow=t_slow, dom_period=period,
+                eigs=lam.numpy())
+
+
+def jacobian_eigs(dyn, x, u, chunk=50):
+    """Eigenvalues of dF/dx at each point: the adapter's closed-form `jacobian` if it has one, else autograd.
+    Computed in chunks of points (an 800 x 800 Jacobian per point adds up quickly)."""
     def f(xi, ui):
         return dyn.F(xi[None], ui[None])[0]
-    J = torch.func.vmap(torch.func.jacrev(f))(x, u)
-    return torch.linalg.eigvals(J)
+    jac = getattr(dyn, "jacobian", None) or torch.func.vmap(torch.func.jacrev(f))
+    return torch.cat([torch.linalg.eigvals(jac(x[i:i + chunk], u[i:i + chunk])) for i in range(0, len(x), chunk)])
 
 
 def cluster(points, tol):
@@ -355,15 +632,19 @@ def count_curve(start, plans, ok, optimal, ns, n_draws=20, seed=0):
     return np.array(out_found), np.array(out_opt)
 
 
-def classify_endpoints(end_plan, end_ok, own_plan, ref_start, ref_rews, A, top=0.99):
+def classify_endpoints(end_plan, end_ok, own_plan, ref_start, ref_rews, A, top=0.99, ref_plan=None):
     """Reward-on test. Each endpoint is 'own' (keeps its start state's baseline plan, which the reference reward
     does not favour), 'favoured' (a path the reference reward favours: in the top 1% of all valid paths from that
-    start), or 'neither'. Also returns the reward percentile of each endpoint."""
+    start, or the reference trial's own decoded plan if `ref_plan` is given), or 'neither'. Also returns the reward
+    percentile of each endpoint. `ref_plan` matters for imperfect decoders: a decoded plan with one wrong step is
+    not a valid path and so has no reward rank, even when the state is the reference trial's own attractor."""
     end_plan, own_plan = torch.as_tensor(end_plan), torch.as_tensor(own_plan)
     end_ok = torch.as_tensor(end_ok)
     rank_end = reward_rank(end_plan, ref_start, ref_rews, A)
     rank_own = reward_rank(own_plan, ref_start, ref_rews, A)
     fav = end_ok & (rank_end >= top)
+    if ref_plan is not None:
+        fav = fav | (end_ok & (end_plan == torch.as_tensor(ref_plan)).all(1))
     own = end_ok & (end_plan == own_plan).all(1) & ~(rank_own >= top)
     label = np.full(len(end_plan), "neither", dtype=object)
     label[fav.numpy()] = "favoured"

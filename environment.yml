@@ -1,4 +1,4 @@
-# One environment for laptop and cluster:  mamba env create -f environment.yml
+# One environment for laptop and cluster:  conda env create -f environment.yml
 # conda-forge picks a CPU build of PyTorch on machines without a GPU (laptop, kempner_cpu)
 # and a CUDA build on GPU nodes.
 name: plandyn

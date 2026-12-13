@@ -1,10 +1,17 @@
-# training outputs and SLURM logs (never commit weights)
-results/
+# training outputs and SLURM logs: only each network's final weights and training log are committed
+# (results/models/<condition>/seed<k>/final.pt, train_log.csv, config.json); checkpoints, snapshots and analysis
+# outputs are not
+results/*
+!results/models/
+results/models/*/*/*
 logs/*
 !logs/.gitkeep
 *.pt
 *.p
 *.pkl
+!results/models/*/*/final.pt
+!results/models/*/*/train_log.csv
+!results/models/*/*/config.json
 
 # python
 __pycache__/

@@ -103,3 +103,77 @@ def test_count_curve_simple():
     ok = np.ones(6, bool)
     found, opt = fp.count_curve(start, plans, ok, plans, ns=[6], n_draws=1)
     assert found[0] == pytest.approx((2 + 1) / 2) and opt[0] == pytest.approx(1.5)
+
+
+# ---------------------------------------------------------------- RNN adapter
+
+def _small_rnn(seed=0, **kw):
+    from plandyn import envs
+    torch.manual_seed(seed)
+    env = envs.MazeEnv(batch_size=6, planning_steps=[2], inp_noise=0.0, inp_noise_planning=0.0)
+    rnn = agents.VanillaRNN(env, Nrec=30, tau=5.0, rec_noise=0.0, iters_per_action=1, **kw)
+    with torch.no_grad():
+        for p in rnn.parameters():
+            p.add_(0.3 * torch.randn_like(p))                           # break symmetric init
+    return rnn, env
+
+
+def test_rnn_F_matches_vanillarnn_step():
+    """One noiseless iteration of RNNDynamics.F equals VanillaRNN.step with one iteration and no noise."""
+    rnn, env = _small_rnn()
+    dyn = fp.RNNDynamics(rnn)
+    rnn.reset()
+    obs = env.observation()
+    x0 = torch.randn(env.batch, rnn.Nrec)
+    rnn.z, rnn.r = x0[..., None].clone(), torch.relu(x0[..., None])
+    with torch.no_grad():
+        rnn.step(obs)
+    ours = dyn.F(x0.double(), dyn.prepare(obs))
+    assert torch.allclose(ours, rnn.z[..., 0].double(), atol=1e-5)
+    pi_ref = rnn.pi.double()
+    assert torch.allclose(dyn.policy(ours), pi_ref, atol=1e-5)
+
+
+def test_rnn_closed_form_jacobian_matches_autograd():
+    rnn, env = _small_rnn(seed=1)
+    dyn = fp.RNNDynamics(rnn)
+    x = torch.randn(5, rnn.Nrec, dtype=torch.float64)
+    u = dyn.prepare(env.observation()[:5])
+    J_closed = dyn.jacobian(x, u)
+    J_auto = torch.func.vmap(torch.func.jacrev(lambda xi, ui: dyn.F(xi[None], ui[None])[0]))(x, u)
+    assert torch.allclose(J_closed, J_auto, atol=1e-10)
+
+
+def test_rnn_from_checkpoint(tmp_path):
+    """A freshly trained tiny network loads with its training maze and condition, and runs trials."""
+    from plandyn import train
+    rnn = train.main(["--condition", "continual", "--seed", "5", "--Nrec", "20", "--batch_size", "8",
+                      "--num_epochs", "2", "--eval_freq", "1", "--num_eval", "1", "--snapshot_freq", "0",
+                      "--outdir", str(tmp_path)])
+    dyn, env = fp.RNNDynamics.from_checkpoint(tmp_path / "continual" / "seed5" / "final.pt", n_trials=12, seed=0)
+    assert dyn.condition == "continual" and dyn.name == "continual_seed5"
+    assert torch.equal(env.walls[0], rnn.env.walls[0]) and env.batch == 12
+    out = dyn.run_trials(env, "planning_only", record_every_tau=2)
+    assert out["x_end"].shape == (12, 20) and out["traj_planning"].shape[1:] == (12, 20)
+    assert 0.0 <= out["accuracy"] <= 1.0
+
+
+def test_stepmap_is_K_iterations_and_jacobian_matches_autograd():
+    rnn, env = _small_rnn(seed=2)
+    dyn = fp.RNNDynamics(rnn)
+    G = fp.StepMap(dyn, K=3)
+    x = torch.randn(4, rnn.Nrec, dtype=torch.float64)
+    u = dyn.prepare(env.observation()[:4])
+    assert torch.allclose(G.F(x, u), dyn.F(dyn.F(dyn.F(x, u), u), u))
+    J_auto = torch.func.vmap(torch.func.jacrev(lambda xi, ui: G.F(xi[None], ui[None])[0]))(x, u)
+    assert torch.allclose(G.jacobian(x, u), J_auto, atol=1e-10)
+    # rollout returns the states at the requested times (tau = 5 iterations)
+    R = fp.rollout(dyn, x, u, [0, 0.2, 1.0])
+    assert torch.equal(R[0], x) and torch.allclose(R[1], dyn.F(x, u))
+
+
+def test_start_baseline_predicts_most_common_location():
+    start = np.array([0, 0, 0, 1, 1])
+    plans = np.array([[1, 2], [1, 3], [4, 3], [5, 6], [5, 6]])
+    out = fp.start_baseline(start, plans, np.array([0, 1, 1]))
+    assert out.tolist() == [[1, 3], [5, 6], [5, 6]]

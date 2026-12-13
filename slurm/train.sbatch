@@ -1,8 +1,8 @@
 #!/bin/bash
-# Train one network per array task on kempner_cpu.
+# Train one network per array task on cluster cpu.
 #
 #   sbatch --array=0-9 slurm/train.sbatch slurm/jobs/core.txt
-#   sbatch --array=0 -c 4 --mem=16G slurm/train.sbatch slurm/jobs/pilot.txt --outdir $PLANDYN_DATA/pilot_c4
+#   sbatch --array=0-4 slurm/train.sbatch slurm/jobs/control_jitter.txt
 #
 # Task i trains the network on line i+1 of the job table. Extra arguments after the table are
 # appended to every line. Submit from the repo root (log paths are relative to it).
@@ -11,7 +11,7 @@
 #SBATCH --partition=kempner_cpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=2              # set from the pilot (2, 4 or 8)
+#SBATCH --cpus-per-task=2              # 2 was fastest per core in the pilot
 #SBATCH --mem=8G                       # must stay <= 4G x cpus-per-task on kempner_cpu
 #SBATCH --time=3-00:00:00              # required; max 7 days
 #SBATCH --output=logs/%x_%A_%a.out     # %x job name, %A array ID, %a task index

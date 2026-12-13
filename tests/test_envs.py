@@ -41,7 +41,7 @@ def test_cumulative_value():
 
 
 def test_reward_input_by_condition():
-    """Planning-only: reward channels carry the landscape during planning and are zero (+noise) during execution.
+    """Working-memory: reward channels carry the landscape during planning and are zero (+noise) during execution.
     Continual: reward channels are present during execution, shifted to be relative to the current step."""
     for working_memory in [True, False]:
         env = envs.MazeEnv(working_memory=working_memory, planning_steps=[2], batch_size=4, inp_noise=0.0, inp_noise_planning=0.0)
