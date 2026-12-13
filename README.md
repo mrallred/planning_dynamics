@@ -1,4 +1,5 @@
 # planning_dynamics
+Code for reproducing the analyses from my final project report titled "Dynamical solutions to sequence planning in task trained RNNs". This project was completed for the Harvard Physics 240: Biological and Artificial Intelligence course in the Fall 2026 semester.
 
 The trained networks are included (`results/models/<condition>/seed<k>/final.pt`), so the analyses can be rerun without training. They can be trained by running: `python -m plandyn.train --condition <planning_only|continual|continual_jitter> --seed <31-35>` (or see `slurm/` for training on a cluster CPU).
 
